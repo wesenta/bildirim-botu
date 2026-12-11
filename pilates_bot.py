@@ -355,7 +355,7 @@ def read_lessons():
 
 
 # ---------------------------------------------------------------- ana akış
-def check(dump=False):
+def check(dump=False, summary=False):
     state = load_state()
     try:
         lessons = read_lessons()
@@ -376,7 +376,10 @@ def check(dump=False):
 
     if not lessons:
         log("Sayfada ders bulunamadı (sistem kapalı olabilir).")
-        if not state.get("empty_warned"):
+        if summary or not state.get("empty_warned"):
+            notify("Pilates botu: ders bulunamadı",
+                   "Giriş yapıldı ama randevu sayfasında ders okunamadı. "
+                   "Sistem şu an kapalı olabilir ya da sayfa düzeni farklı.", priority=3, tags=("warning",))
             state["empty_warned"] = True
         save_state(state)
         return 0
@@ -399,6 +402,9 @@ def check(dump=False):
         extra = f"{free} boş yer" if free else "Yer açıldı"
         notify("Pilates: yer açıldı! 🎉", f"{extra}\n{text[:250]}")
 
+    if summary or not prev:
+        send_summary(lessons, first_run=not prev and not summary)
+
     counts = {s: sum(1 for v in current.values() if v["status"] == s) for s in ("open", "full", "unknown")}
     log(f"{len(current)} ders | açık={counts['open']} dolu={counts['full']} "
         f"bilinmeyen={counts['unknown']} | bildirim={len(alerts)}")
@@ -408,11 +414,29 @@ def check(dump=False):
     return 0
 
 
+def send_summary(lessons, first_run=False):
+    rows = [(l["text"], *classify(l)) for l in lessons]
+    open_rows = [r for r in rows if r[1] == "open"]
+    full_rows = [r for r in rows if r[1] == "full"]
+    lines = [f"Toplam {len(rows)} ders: {len(open_rows)} boş yerli, {len(full_rows)} dolu."]
+    if open_rows:
+        lines.append("\nBoş yer olanlar:")
+        for text, _, free in open_rows[:20]:
+            lines.append(f"• {text[:120]}" + (f"  ({free} boş)" if free else ""))
+    if full_rows:
+        lines.append("\nDolu (yer açılınca haber vereceğim):")
+        for text, _, _ in full_rows[:20]:
+            lines.append(f"• {make_key(text)[:120]}")
+    title = "Pilates botu başladı 👀" if first_run else "Pilates: şu anki durum"
+    notify(title, "\n".join(lines)[:3500], priority=3, tags=("clipboard",))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--loop", type=int, default=0, help="Saniye cinsinden tekrar aralığı (0 = tek sefer)")
     ap.add_argument("--dump", action="store_true", help="Bulunan dersleri yazdır")
     ap.add_argument("--test-notify", action="store_true", help="Deneme bildirimi gönder")
+    ap.add_argument("--summary", action="store_true", help="Şu anki durumu Telegram'a gönder")
     ap.add_argument("--chat-id", action="store_true", help="Telegram chat id'ni bul")
     args = ap.parse_args()
 
@@ -426,7 +450,7 @@ def main():
         print("ONS_AD_SOYAD ve ONS_DOGUM_TARIHI ayarlanmalı.", file=sys.stderr)
         return 2
     if not args.loop:
-        return check(args.dump)
+        return check(args.dump, args.summary)
     while True:
         check(args.dump)
         time.sleep(args.loop + random.randint(0, 30))
