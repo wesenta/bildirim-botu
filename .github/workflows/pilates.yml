@@ -1,0 +1,70 @@
+name: Pilates boş yer takibi
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # her 5 dakikada bir (GitHub bazen birkaç dakika geciktirir)
+  workflow_dispatch:          # Actions sekmesinden elle de çalıştırılabilir
+    inputs:
+      test_notify:
+        description: "Sadece deneme bildirimi gönder"
+        type: boolean
+        default: false
+      find_chat_id:
+        description: "Telegram chat id'mi bul (önce bota /start yaz)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: pilates-bot
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      ONS_USER: ${{ secrets.ONS_USER }}
+      ONS_PASS: ${{ secrets.ONS_PASS }}
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      WATCH: ${{ vars.WATCH }}
+      TZ: Europe/Istanbul
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Kurulum
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Önceki durumu geri yükle
+        uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: pilates-state-${{ github.run_id }}
+          restore-keys: pilates-state-
+
+      - name: Telegram chat id bul
+        if: ${{ inputs.find_chat_id }}
+        run: python pilates_bot.py --chat-id
+
+      - name: Deneme bildirimi
+        if: ${{ inputs.test_notify }}
+        run: python pilates_bot.py --test-notify
+
+      - name: Kontrol et
+        if: ${{ !inputs.test_notify && !inputs.find_chat_id }}
+        run: python pilates_bot.py
+
+      - name: Durumu kaydet
+        if: ${{ always() && hashFiles('state.json') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: state.json
+          key: pilates-state-${{ github.run_id }}
