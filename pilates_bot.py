@@ -244,18 +244,18 @@ def settle(page, ms=8000):
         pass
 
 
-def goto(page, url, timeout=40000):
+def goto(page, url, timeout=40000, attempts=3):
     """Sayfayı açar. Yavaş/takılan dış dosyaları beklemez; sayfanın metni gelince devam eder."""
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             page.goto(url, wait_until="commit", timeout=timeout)
             page.wait_for_function("document.body && document.body.innerText.trim().length > 20",
                                    timeout=25000)
             break
         except Exception:
-            if attempt == 2:
+            if attempt == attempts - 1:
                 raise
-            log(f"Sayfa geç açıldı, tekrar deneniyor ({attempt + 1}/3):", url)
+            log(f"Sayfa geç açıldı, tekrar deneniyor ({attempt + 1}/{attempts}):", url)
             page.wait_for_timeout(5000)
     settle(page, 5000)
 
@@ -355,8 +355,9 @@ def set_value(loc, value):
         pass
 
 
-def login(page):
-    goto(page, RANDEVU_URL)
+def login(page, quick=False):
+    # Kayıtlı oturumla denerken uzun bekleme: takılırsa hemen temiz girişe geç
+    goto(page, RANDEVU_URL, timeout=25000 if quick else 40000, attempts=1 if quick else 3)
     if not looks_logged_out(page):
         log("Önceki oturum açık, yeniden giriş yapılmadı.")
         return True
@@ -398,6 +399,9 @@ def login(page):
     return True
 
 
+USE_SESSION = os.getenv("USE_SESSION", "1") != "0"
+
+
 def read_lessons(after=None):
     """Dersleri okur. 'after(page, lessons)' verilirse tarayıcı kapanmadan önce çalışır
     (otomatik rezervasyon için)."""
@@ -406,15 +410,30 @@ def read_lessons(after=None):
         if CHROME_PATH:
             kw["executable_path"] = CHROME_PATH
         browser = p.chromium.launch(**kw)
-        session = {}
-        if SESSION_FILE.exists():
-            session["storage_state"] = str(SESSION_FILE)  # önceki oturumla devam et
-        ctx = browser.new_context(user_agent=UA, locale="tr-TR", timezone_id="Europe/Istanbul",
-                                  viewport={"width": 1280, "height": 900}, **session)
-        ctx.route("**/*", block_extras)
-        page = ctx.new_page()
         try:
-            login(page)
+            use_session = USE_SESSION and SESSION_FILE.exists()
+            while True:
+                opts = {"storage_state": str(SESSION_FILE)} if use_session else {}
+                ctx = browser.new_context(user_agent=UA, locale="tr-TR", timezone_id="Europe/Istanbul",
+                                          viewport={"width": 1280, "height": 900}, **opts)
+                ctx.route("**/*", block_extras)
+                page = ctx.new_page()
+                try:
+                    login(page, quick=use_session)
+                    break
+                except Exception as e:
+                    ctx.close()
+                    if use_session:
+                        # Kayıtlı oturum sunucuda kilitli kalmış olabilir: bırak, temiz giriş yap
+                        log("Kayıtlı oturumla sayfa açılmadı, temiz girişle tekrar deneniyor:", short_error(e))
+                        SESSION_FILE.unlink(missing_ok=True)
+                        use_session = False
+                        continue
+                    if "Timeout" in str(e):
+                        raise RuntimeError("Site cevap vermedi (zaman aşımı). Site yavaş olabilir ya da "
+                                           "GitHub sunucularından gelen bağlantıyı engelliyor olabilir.") from e
+                    raise
+
             page.wait_for_timeout(2000)  # AJAX ile yüklenen takvim için
             lessons = page.evaluate(EXTRACT_JS)
             save_debug(page, "randevu")
@@ -425,10 +444,11 @@ def read_lessons(after=None):
                     log("HATA (rezervasyon adımı):", e)
                     notify("Pilates botu", f"Rezervasyon adımında sorun: {short_error(e)}",
                            priority=3, tags=("warning",))
-            try:
-                ctx.storage_state(path=str(SESSION_FILE))
-            except Exception as e:
-                log("oturum kaydedilemedi:", e)
+            if USE_SESSION:
+                try:
+                    ctx.storage_state(path=str(SESSION_FILE))
+                except Exception as e:
+                    log("oturum kaydedilemedi:", e)
             return lessons
         finally:
             browser.close()
