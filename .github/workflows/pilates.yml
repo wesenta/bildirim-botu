@@ -73,6 +73,7 @@ jobs:
         if: ${{ inputs.soru != '' }}
         env:
           SORU: ${{ inputs.soru }}
+          USE_SESSION: "0"   # zamanlanmış kontrolle aynı oturumu paylaşıp kilitlenmesin
         run: python pilates_bot.py --soru "$SORU"
 
       - name: Telegram chat id bul
