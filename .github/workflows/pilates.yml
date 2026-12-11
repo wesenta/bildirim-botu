@@ -2,7 +2,8 @@ name: Pilates boş yer takibi
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # her 5 dakikada bir (GitHub bazen birkaç dakika geciktirir)
+    # 10 dakikada bir, sadece 07:00-23:00 (Türkiye saati = UTC+3, cron UTC ile yazılır)
+    - cron: "*/10 4-19 * * *"
   workflow_dispatch:          # Actions sekmesinden elle ya da Telegram'dan tetiklenir
     inputs:
       soru:
@@ -57,19 +58,20 @@ jobs:
             python -m playwright install --with-deps chromium
           fi
 
+      - name: Önceki durumu ve oturumu geri yükle
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            state.json
+            session.json
+          key: pilates-state-${{ github.run_id }}
+          restore-keys: pilates-state-
+
       - name: Telegram sorusunu cevapla
         if: ${{ inputs.soru != '' }}
         env:
           SORU: ${{ inputs.soru }}
         run: python pilates_bot.py --soru "$SORU"
-
-      - name: Önceki durumu geri yükle
-        if: ${{ inputs.soru == '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: state.json
-          key: pilates-state-${{ github.run_id }}
-          restore-keys: pilates-state-
 
       - name: Telegram chat id bul
         if: ${{ inputs.find_chat_id }}
@@ -81,11 +83,16 @@ jobs:
 
       - name: Kontrol et
         if: ${{ inputs.soru == '' && !inputs.test_notify && !inputs.find_chat_id }}
-        run: python pilates_bot.py ${{ inputs.ozet && '--summary' || '' }}
+        run: |
+          # zamanlanmış kontrolleri her seferinde rastgele 0-90 sn kaydır
+          if [ "${{ github.event_name }}" = "schedule" ]; then sleep $((RANDOM % 90)); fi
+          python pilates_bot.py ${{ inputs.ozet && '--summary' || '' }}
 
       - name: Durumu kaydet
         if: ${{ always() && inputs.soru == '' && hashFiles('state.json') != '' }}
         uses: actions/cache/save@v4
         with:
-          path: state.json
+          path: |
+            state.json
+            session.json
           key: pilates-state-${{ github.run_id }}
