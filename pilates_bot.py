@@ -60,8 +60,8 @@ LOGGED_OUT_PATTERNS = re.compile(r"tekrar giri[şs]|oturum(unuz)?\s+(sona|kapan|
 # sonra içinde saat (19:00 gibi) geçen en yakın üst kutuyu "ders" sayar.
 EXTRACT_JS = r"""
 () => {
-  const ACTION = /(haber\s*ver|randevu\s*al|rezervasyon|rezerve|kat[ıi]l|kaydol|bekleme)/i;
-  const FREE = /\b\d+\s*bo[şs]\b|bo[şs]\s*(yer|kontenjan)?\s*[:=]?\s*\d+/i;
+  const ACTION = /(haber\s*ver|randevu\s*al|randevu\s*[iİı]ptal|rezervasyon|rezerve|kat[ıi]l|kaydol|bekleme)/i;
+  const FREE = /\b\d+\s*bo[şs]\b|bo[şs]\s*(yer|kontenjan)?\s*[:=]?\s*\d+|^\s*\d+\s*ki[şs]i\s*$/i;
   const TIME = /\b([01]?\d|2[0-3])[:.][0-5]\d\b/;
   const CLICKABLE = 'button, a, input[type=button], input[type=submit], [onclick], [role=button]';
   const label = el => ((el.innerText || el.value || el.title || el.getAttribute('aria-label') || '') + '').replace(/\s+/g, ' ').trim();
@@ -105,7 +105,7 @@ def notify(title, message, priority=5, tags=("tada",)):
     if TG_TOKEN and TG_CHAT_ID:
         r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json={
             "chat_id": TG_CHAT_ID,
-            "text": f"<b>{html.escape(title)}</b>\n\n{html.escape(message)}",
+            "text": f"<b>{html.escape(title, quote=False)}</b>\n\n{html.escape(message, quote=False)}",
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
             "reply_markup": {"inline_keyboard": [[{"text": "Randevu sayfasını aç", "url": RANDEVU_URL}]]},
@@ -156,33 +156,49 @@ def save_state(state):
 
 
 # ---------------------------------------------------------------- ders çözümleme
+# Kontenjan sütunu: "4 kişi" = boş yer sayısı. "7 KİŞİLİK SALON" ile karışmasın diye
+# 'kişi'den sonra harf gelmemeli.
+KISI_RE = re.compile(r"(\d+)\s*(?:kişi|kisi|Kişi|KİŞİ|KISI)(?![^\W\d_])")
+BUTTON_RE = re.compile(
+    r"(?:as[ıi]l|yedek)?\s*randevu\s*(?:al|iptal\s*et)|haber\s*verme|haber\s*ver"
+    r"|rezervasyon\w*|rezerve|kat[ıi]l|kaydol|bekleme\s*listesi", re.I)
+
+
 def free_count(text):
-    m = (re.search(r"(\d+)\s*bo[şs]\b", text, re.I)
+    m = (KISI_RE.search(text)
+         or re.search(r"(\d+)\s*bo[şs]\b", text, re.I)
          or re.search(r"bo[şs]\s*(?:yer|kontenjan)?\s*[:=]?\s*(\d+)", text, re.I))
     return int(m.group(1)) if m else None
 
 
 def classify(lesson):
-    """'full' (dolu / haber ver), 'open' (yer var) ya da 'unknown'."""
+    """'open' (yer var), 'full' (dolu / haber ver), 'booked' (randevun var) ya da 'unknown'."""
     text = lesson["text"]
-    acts = " ".join(lesson.get("actions", []))
+    blob = text + " " + " ".join(lesson.get("actions", []))
     free = free_count(text)
+    if re.search(r"iptal", blob, re.I):
+        return "booked", free  # zaten randevun var
+    if re.search(r"haber\s*ver|yedek|bekleme|dolu", blob, re.I):
+        return "full", 0
     if free is not None:
         return ("open" if free > 0 else "full"), free
-    if re.search(r"haber\s*ver|dolu|bekleme", text + " " + acts, re.I):
-        return "full", 0
-    if re.search(r"randevu\s*al|rezerv|kat[ıi]l|kaydol", acts, re.I):
+    if re.search(r"randevu\s*al|rezerv|kat[ıi]l|kaydol", blob, re.I):
         return "open", None
     return "unknown", None
 
 
 def make_key(text):
-    """Değişen kısımları (boş sayısı, buton yazısı) çıkarıp dersin sabit kimliğini üretir."""
-    k = re.sub(r"\d+\s*/\s*\d+", " ", text)
+    """Değişen kısımları (boş yer sayısı, buton yazısı) çıkarıp dersin sabit kimliğini üretir.
+    Ör: '14.12.26 - Pazartesi 11:30 7 KİŞİLİK SALON SİNEM'"""
+    k = KISI_RE.sub(" ", text)
+    k = re.sub(r"\d+\s*/\s*\d+", " ", k)
     k = re.sub(r"\d+\s*bo[şs]\b|bo[şs]\s*(yer|kontenjan)?\s*[:=]?\s*\d+", " ", k, flags=re.I)
-    k = re.sub(r"(kontenjan|kapasite|dolu|kişi|kisi)\s*[:=]?\s*\d*", " ", k, flags=re.I)
-    k = re.sub(r"haber\s*ver|randevu\s*al|rezervasyon\w*|rezerve|kat[ıi]l|kaydol|bekleme\s*listesi", " ", k, flags=re.I)
+    k = BUTTON_RE.sub(" ", k)
     return re.sub(r"\s+", " ", k).strip()
+
+
+def pretty(text, free=None):
+    return make_key(text)[:120] + (f" — {free} boş yer" if free else "")
 
 
 def tr_fold(s):
@@ -442,10 +458,13 @@ def answer_request(msg, lessons):
     else:
         lines = [f"{scope} {len(open_rows)} derste boş yer var:"]
         for text, _, free in open_rows:
-            lines.append(f"• {make_key(text)[:120]}" + (f" — {free} boş" if free else ""))
+            lines.append(f"• {pretty(text, free)}")
         if full_n:
             lines.append(f"\n{full_n} ders dolu, yer açılınca haber vereceğim.")
         body = "\n".join(lines)
+    booked = [r for r in sel if r[1] == "booked"]
+    if booked:
+        body += "\n\nRandevun olanlar:\n" + "\n".join(f"• {make_key(t)[:120]}" for t, _, _ in booked)
     send_chunks("Boş yerler 📋", body)
 
 
@@ -509,17 +528,16 @@ def check(dump=False, summary=False):
             alerts.append((l["text"], free))
 
     for text, free in alerts:
-        extra = f"{free} boş yer" if free else "Yer açıldı"
-        notify("Pilates: yer açıldı! 🎉", f"{extra}\n{text[:250]}")
+        notify("Pilates: yer açıldı! 🎉", pretty(text, free))
 
     for q in questions:
         answer_request(q, lessons)
     if summary or (not prev and not questions):
         send_summary(lessons, first_run=not prev and not summary)
 
-    counts = {s: sum(1 for v in current.values() if v["status"] == s) for s in ("open", "full", "unknown")}
+    counts = {s: sum(1 for v in current.values() if v["status"] == s) for s in ("open", "full", "booked", "unknown")}
     log(f"{len(current)} ders | açık={counts['open']} dolu={counts['full']} "
-        f"bilinmeyen={counts['unknown']} | bildirim={len(alerts)}")
+        f"randevun={counts['booked']} bilinmeyen={counts['unknown']} | bildirim={len(alerts)}")
     state["lessons"] = current
     state["last_check"] = datetime.now().isoformat(timespec="seconds")
     save_state(state)
@@ -550,7 +568,7 @@ def send_summary(lessons, first_run=False):
     if open_rows:
         lines.append("\nBoş yer olanlar:")
         for text, _, free in open_rows:
-            lines.append(f"• {make_key(text)[:120]}" + (f" — {free} boş" if free else ""))
+            lines.append(f"• {pretty(text, free)}")
     if full_rows:
         lines.append("\nDolu (yer açılınca haber vereceğim):")
         for text, _, _ in full_rows[:30]:
