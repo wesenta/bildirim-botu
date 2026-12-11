@@ -244,16 +244,32 @@ def settle(page, ms=8000):
         pass
 
 
-def goto(page, url, timeout=45000):
-    for attempt in range(2):
+def goto(page, url, timeout=40000):
+    """Sayfayı açar. Yavaş/takılan dış dosyaları beklemez; sayfanın metni gelince devam eder."""
+    for attempt in range(3):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            page.goto(url, wait_until="commit", timeout=timeout)
+            page.wait_for_function("document.body && document.body.innerText.trim().length > 20",
+                                   timeout=25000)
             break
         except Exception:
-            if attempt:
+            if attempt == 2:
                 raise
-            log("Sayfa geç açıldı, tekrar deneniyor:", url)
-    settle(page)
+            log(f"Sayfa geç açıldı, tekrar deneniyor ({attempt + 1}/3):", url)
+            page.wait_for_timeout(5000)
+    settle(page, 5000)
+
+
+TRACKERS = ("google-analytics", "googletagmanager", "doubleclick", "facebook", "hotjar",
+            "yandex", "clarity.ms", "tawk.to", "jivosite")
+
+
+def block_extras(route):
+    """Resim, yazı tipi ve takip kodlarını yükleme: hem hızlanır hem takılma riski azalır."""
+    req = route.request
+    if req.resource_type in ("image", "font", "media") or any(t in req.url for t in TRACKERS):
+        return route.abort()
+    return route.continue_()
 
 
 def short_error(e):
@@ -382,7 +398,9 @@ def login(page):
     return True
 
 
-def read_lessons():
+def read_lessons(after=None):
+    """Dersleri okur. 'after(page, lessons)' verilirse tarayıcı kapanmadan önce çalışır
+    (otomatik rezervasyon için)."""
     with sync_playwright() as p:
         kw = {"headless": True}
         if CHROME_PATH:
@@ -393,12 +411,20 @@ def read_lessons():
             session["storage_state"] = str(SESSION_FILE)  # önceki oturumla devam et
         ctx = browser.new_context(user_agent=UA, locale="tr-TR", timezone_id="Europe/Istanbul",
                                   viewport={"width": 1280, "height": 900}, **session)
+        ctx.route("**/*", block_extras)
         page = ctx.new_page()
         try:
             login(page)
             page.wait_for_timeout(2000)  # AJAX ile yüklenen takvim için
             lessons = page.evaluate(EXTRACT_JS)
             save_debug(page, "randevu")
+            if after:
+                try:
+                    after(page, lessons)
+                except Exception as e:
+                    log("HATA (rezervasyon adımı):", e)
+                    notify("Pilates botu", f"Rezervasyon adımında sorun: {short_error(e)}",
+                           priority=3, tags=("warning",))
             try:
                 ctx.storage_state(path=str(SESSION_FILE))
             except Exception as e:
@@ -406,6 +432,258 @@ def read_lessons():
             return lessons
         finally:
             browser.close()
+
+
+# ---------------------------------------------------------------- otomatik rezervasyon
+# Hedefler GitHub'da HEDEF adlı repo değişkeninde durur: "14.12.26 10:30;18.12.26 19:00"
+GH_PAT = os.getenv("GH_PAT", "")
+GH_REPO = os.getenv("GITHUB_REPOSITORY", "")
+LESSON_DATE_RE = re.compile(r"\b(\d{1,2})\.(\d{1,2})\.(\d{2,4})\b")
+BOOK_BTN_RE = re.compile(r"as[ıi]l\s*randevu\s*al", re.I)
+
+
+def lesson_dt(text):
+    """Ders metninden ('14.12.26', '10:30') çıkarır."""
+    d, t = LESSON_DATE_RE.search(text), LESSON_TIME_RE.search(text)
+    if not (d and t):
+        return None
+    y = int(d[3]) % 100
+    return f"{int(d[1]):02d}.{int(d[2]):02d}.{y:02d}", f"{int(t[1]):02d}:{int(t[2]):02d}"
+
+
+def target_date(key):
+    dd, mm, yy = map(int, key.split()[0].split("."))
+    return date(2000 + yy, mm, dd)
+
+
+def gh(method, path, **kw):
+    return requests.request(method, f"https://api.github.com/repos/{GH_REPO}{path}", timeout=15,
+                            headers={"Authorization": f"Bearer {GH_PAT}",
+                                     "Accept": "application/vnd.github+json",
+                                     "X-GitHub-Api-Version": "2022-11-28"}, **kw)
+
+
+def get_targets():
+    if GH_PAT and GH_REPO:
+        r = gh("GET", "/actions/variables/HEDEF")
+        if r.status_code == 404:
+            return []
+        r.raise_for_status()
+        value = r.json().get("value", "")
+    else:
+        value = os.getenv("HEDEF", "")
+    return [x.strip() for x in value.split(";") if x.strip() and x.strip() != "-"]
+
+
+def save_targets(targets):
+    if not (GH_PAT and GH_REPO):
+        raise RuntimeError("GH_PAT secret'ı eklenmemiş, hedefler kaydedilemiyor.")
+    targets = sorted(set(targets), key=lambda k: (target_date(k), k.split()[1]))
+    if not targets:
+        r = gh("DELETE", "/actions/variables/HEDEF")
+        if r.status_code not in (204, 404):
+            r.raise_for_status()
+        return
+    body = {"name": "HEDEF", "value": ";".join(targets)}
+    r = gh("PATCH", "/actions/variables/HEDEF", json=body)
+    if r.status_code == 404:
+        r = gh("POST", "/actions/variables", json=body)
+    r.raise_for_status()
+
+
+def find_lesson(lessons, key):
+    d, t = key.split()
+    for l in lessons:
+        if lesson_dt(l["text"]) == (d, t):
+            return l
+    return None
+
+
+def try_book(page, key, lessons):
+    """Tek bir hedef için rezervasyon dener. Dönüş: (sonuç, açıklama)."""
+    d, t = key.split()
+    lesson = find_lesson(lessons, key)
+    if not lesson:
+        return "notfound", ""
+    status, free = classify(lesson)
+    if status == "booked":
+        return "already", ""
+    if status != "open":
+        return "full", ""
+
+    btn = page.locator(f"button[derstarih^='{d}'][derssaat='{t}']").filter(has_text=BOOK_BTN_RE)
+    if not btn.count():  # yedek yol: satırdan bul
+        btn = (page.locator("tr").filter(has_text=d).filter(has_text=t)
+               .locator("button, a, input[type=button]").filter(has_text=BOOK_BTN_RE))
+    if not btn.count():
+        return "nobutton", ""
+
+    seen, mismatch = [], []
+
+    def on_dialog(dlg):
+        seen.append(dlg.message.replace("\n", " ").strip())
+        if dlg.type == "confirm":
+            # Sadece onay penceresi doğru dersi söylüyorsa Tamam'a bas
+            if d in dlg.message and t in dlg.message:
+                dlg.accept()
+            else:
+                log("Onay penceresi beklenen dersi göstermiyor, iptal edildi:", dlg.message)
+                mismatch.append(dlg.message)
+                dlg.dismiss()
+        else:
+            dlg.accept()
+
+    page.on("dialog", on_dialog)
+    try:
+        log("Rezervasyon deneniyor:", key)
+        btn.first.click()
+        page.wait_for_timeout(3000)
+        settle(page, 10000)
+    finally:
+        page.remove_listener("dialog", on_dialog)
+
+    if mismatch:
+        return "mismatch", " ".join(mismatch[0].split())
+
+    # Doğrula: sayfayı yeniden aç, o satırda artık 'İptal Et' olmalı
+    goto(page, RANDEVU_URL)
+    page.wait_for_timeout(1500)
+    fresh = page.evaluate(EXTRACT_JS)
+    after = find_lesson(fresh, key)
+    if after and classify(after)[0] == "booked":
+        return "booked", " | ".join(seen)
+    return "failed", " | ".join(seen) or "onay penceresi çıkmadı"
+
+
+def process_targets(page, lessons):
+    """Hedeflerden yer açılanlara rezervasyon yapar; biten/geçen hedefleri listeden çıkarır."""
+    try:
+        targets = get_targets()
+    except Exception as e:
+        log("Hedefler okunamadı:", e)
+        return
+    if not targets:
+        return
+    keep, changed = [], False
+    for key in targets:
+        try:
+            past = target_date(key) < date.today()
+        except Exception:
+            changed = True  # bozuk kayıt
+            continue
+        if past:
+            notify("Pilates: hedef süresi geçti ⌛", f"{key} için yer açılmadı, listeden çıkardım.",
+                   priority=3, tags=("hourglass",))
+            changed = True
+            continue
+        result, info = try_book(page, key, lessons)
+        lesson = find_lesson(lessons, key)
+        name = make_key(lesson["text"]) if lesson else key
+        if result == "booked":
+            notify("Rezervasyon yapıldı ✅",
+                   f"{name}\n\nGidemeyeceksen randevu sayfasından iptal edebilirsin.", tags=("white_check_mark",))
+            changed = True
+            if info:
+                log("Site mesajı:", info)
+        elif result == "already":
+            notify("Pilates", f"{name} için zaten randevun var, hedeften çıkardım.", priority=3)
+            changed = True
+        elif result == "mismatch":
+            notify("Rezervasyon yapılmadı ⚠️",
+                   f"{name} için Randevu Al'a bastım ama sitenin onay penceresi başka bir ders gösterdi:\n"
+                   f"\"{info[:200]}\"\nGüvenlik için İptal'e bastım, rezervasyon yapılmadı. "
+                   "Hedefi listeden çıkardım; sayfadan kendin bakabilirsin.", priority=5, tags=("warning",))
+            changed = True
+        elif result == "failed":
+            notify("Rezervasyon doğrulanamadı ⚠️",
+                   f"{name} için Randevu Al'a bastım ama randevu görünmüyor.\nSite: {info[:200]}\n"
+                   "Lütfen sayfadan kontrol et. Bu hedefi listeden çıkardım, istersen tekrar ekle.",
+                   priority=5, tags=("warning",))
+            changed = True
+        else:  # full / notfound / nobutton: beklemeye devam
+            if result == "nobutton":
+                log("Hedef açık görünüyor ama buton bulunamadı:", key)
+            keep.append(key)
+    if changed:
+        save_targets(keep)
+
+
+def command_of(question):
+    t = tr_fold(question).strip()
+    is_rez = re.match(r"^/?(rez|rezervasyon|otomatik|hedef|ayir)", t)
+    if is_rez and re.search(r"\b(iptal|sil|kaldir|vazgec|cikar)", t):
+        return "remove"
+    if re.match(r"^/?(hedefler|hedeflerim|rezlerim|takiptekiler)\b", t) or t in ("hedef", "rez", "/rez"):
+        return "list"
+    if is_rez:
+        return "add"
+    return "query"
+
+
+def strip_command(question):
+    return re.sub(r"^\s*/?\S+\s*", "", question, count=1)
+
+
+def handle_list():
+    targets = get_targets()
+    if not targets:
+        send_chunks("Rezervasyon hedefleri", "Hiç hedef yok. Eklemek için: rez 14.12 10:30")
+    else:
+        send_chunks("Rezervasyon hedefleri 🎯",
+                    "Yer açılınca bu derslere rezervasyon yapacağım:\n" + "\n".join(f"• {k}" for k in targets)
+                    + "\n\nSilmek için: rez iptal (hepsi) ya da rez iptal 14.12 10:30")
+
+
+def handle_remove(question):
+    targets = get_targets()
+    q = parse_query(strip_command(question))
+    if not (q["days"] or q["dates"] or q["times"] or q["hours"]):
+        removed, keep = targets, []
+    else:
+        removed = [k for k in targets if lesson_matches(k, q)]
+        keep = [k for k in targets if k not in removed]
+    save_targets(keep)
+    if removed:
+        send_chunks("Rezervasyon hedefleri", "Çıkardım:\n" + "\n".join(f"• {k}" for k in removed))
+    else:
+        send_chunks("Rezervasyon hedefleri", "Bu tarif ettiğin bir hedef bulamadım. 'hedefler' yazıp listeye bakabilirsin.")
+
+
+def handle_add(question, lessons):
+    """'rez 14.12 10:30' -> o tarih ve saatteki dersi hedefe ekler. Gün adı değil, tarih gerekir."""
+    q = parse_query(strip_command(question))
+    if not (q["date_objs"] and q["times"]):
+        send_chunks("Rezervasyon",
+                    "Tarih ve saat birlikte lazım, ör: rez 14.12 10:30\n"
+                    "Birden fazla için: rez 14.12 10:30, 18.12 19:00")
+        return False
+    # Mesajdaki her tarih-saat çiftini sırayla eşle (rez 14.12 10:30, 18.12 19:00)
+    pairs = []
+    for m in re.finditer(r"(\d{1,2})[./](\d{1,2})(?:[./]\d{2,4})?\D{0,12}?([01]?\d|2[0-3])[:.]([0-5]\d)", question):
+        try:
+            d = date(date.today().year, int(m[2]), int(m[1]))
+        except ValueError:
+            continue
+        if d < date.today() - timedelta(days=1):
+            d = d.replace(year=d.year + 1)
+        pairs.append(f"{d.day:02d}.{d.month:02d}.{d.year % 100:02d} {int(m[3]):02d}:{int(m[4]):02d}")
+    if not pairs:
+        send_chunks("Rezervasyon", "Tarih ve saati anlayamadım. Şöyle yaz: rez 14.12 10:30")
+        return False
+    targets = get_targets()
+    save_targets(targets + pairs)
+    lines = []
+    for k in pairs:
+        l = find_lesson(lessons, k)
+        if not l:
+            note = "henüz listede yok, açılınca bakacağım"
+        else:
+            note = {"open": "şu an yer var, hemen deniyorum",
+                    "full": "şu an dolu, yer açılınca alacağım",
+                    "booked": "zaten randevun var"}.get(classify(l)[0], "durumu belirsiz, izliyorum")
+        lines.append(f"• {make_key(l['text']) if l else k} — {note}")
+    send_chunks("Rezervasyon hedefi kaydedildi 🎯", "\n".join(lines))
+    return True
 
 
 # ---------------------------------------------------------------- Telegram'dan gelen sorular
@@ -429,48 +707,104 @@ def lesson_index(text):
     return t
 
 
+DAY_LABEL = {"pazartesi": "Pazartesi", "sali": "Salı", "carsamba": "Çarşamba", "persembe": "Perşembe",
+             "cuma": "Cuma", "cumartesi": "Cumartesi", "pazar": "Pazar"}
+LESSON_TIME_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+
+
 def parse_query(msg):
-    """'salı ve perşembe boş mu', 'yarın', '15.12' gibi mesajlardan gün/tarih filtresi çıkarır."""
+    """'salı 19:00', 'salı ve perşembe akşam', 'yarın 10:30', '15.12 saat 19' gibi mesajlardan
+    gün / tarih / saat filtresi çıkarır. Gün ve saatler birlikte uygulanır."""
     t = tr_fold(msg)
-    days, dates = set(), set()
+    q = {"days": set(), "dates": set(), "times": set(), "hours": set(), "periods": set()}
     for w in re.findall(r"[a-z]+", t):
         hit = [d for d in DAYS if w.startswith(d)]
         if hit:
-            days.add(max(hit, key=len))  # 'pazartesi' 'pazar' sanılmasın
+            q["days"].add(max(hit, key=len))  # 'pazartesi' 'pazar' sanılmasın
         if w.startswith("bugun"):
-            dates.add(date.today())
+            q["dates"].add(date.today())
         if w.startswith("yarin"):
-            dates.add(date.today() + timedelta(days=1))
+            q["dates"].add(date.today() + timedelta(days=1))
+        if w.startswith("sabah"):
+            q["periods"].add("sabah")
+        if w.startswith("ogle"):
+            q["periods"].add("öğle")
+        if w.startswith("aksam"):
+            q["periods"].add("akşam")
     for m in DATE_RE.finditer(msg):
         try:
-            dates.add(date(date.today().year, int(m[2]), int(m[1])))
+            d = date(date.today().year, int(m[2]), int(m[1]))
         except ValueError:
-            pass
-    return days, {f"{d.day}.{d.month}" for d in dates}
+            continue
+        if d < date.today() - timedelta(days=1):
+            d = d.replace(year=d.year + 1)  # Aralık'ta "05.01" yazınca gelecek yıl
+        q["dates"].add(d)
+    # Saatler: 19:00, 10.30 (geçerli tarih gibi görünmeyenler), "saat 19", "19'da"
+    for m in re.finditer(r"(?<![\d.:])([01]?\d|2[0-3])([:.])([0-5]\d)(?![\d.])", msg):
+        h, sep, mi = int(m[1]), m[2], int(m[3])
+        if sep == "." and 1 <= mi <= 12:
+            continue  # 15.12 gibi: bu bir tarih
+        q["times"].add((h, mi))
+    for m in re.finditer(r"saat\s*(\d{1,2})(?![\d:.])|(?<![\d.:])(\d{1,2})\s*['’]?\s*(?:da|de|ta|te)\b", t):
+        h = int(m[1] or m[2])
+        if 0 <= h <= 23:
+            q["hours"].add(h)
+    q["date_objs"] = set(q["dates"])
+    q["dates"] = {f"{d.day}.{d.month}" for d in q["dates"]}
+    return q
+
+
+def query_label(q):
+    parts = [DAY_LABEL[d] for d in DAYS if d in q["days"]]
+    parts += sorted(q["dates"], key=lambda x: tuple(map(int, x.split(".")))[::-1])
+    parts += [f"{h:02d}:{m:02d}" for h, m in sorted(q["times"])]
+    parts += [f"saat {h}" for h in sorted(q["hours"])]
+    parts += sorted(q["periods"])
+    return ", ".join(parts)
+
+
+def lesson_matches(text, q):
+    if q["days"] or q["dates"]:
+        idx = lesson_index(text)
+        day_ok = (any(re.search(rf"\b{d}\b", idx) for d in q["days"])
+                  or any(re.search(rf"(?<![\d.]){re.escape(x)}\b", idx) for x in q["dates"]))
+        if not day_ok:
+            return False
+    if q["times"] or q["hours"] or q["periods"]:
+        m = LESSON_TIME_RE.search(text)
+        if not m:
+            return False
+        h, mi = int(m[1]), int(m[2])
+        return ((h, mi) in q["times"] or h in q["hours"]
+                or ("sabah" in q["periods"] and h < 12)
+                or ("öğle" in q["periods"] and 12 <= h < 15)
+                or ("akşam" in q["periods"] and h >= 17))
+    return True
 
 
 def answer_request(msg, lessons):
-    days, dates = parse_query(msg)
+    q = parse_query(msg)
+    label = query_label(q)
     rows = [(l["text"], *classify(l)) for l in lessons]
-    def wanted(text):
-        if not days and not dates:
-            return True
-        idx = lesson_index(text)
-        return any(re.search(rf"\b{d}\b", idx) for d in days) or any(re.search(rf"(?<![\d.]){re.escape(x)}\b", idx) for x in dates)
-    sel = [r for r in rows if wanted(r[0])]
+    sel = [r for r in rows if lesson_matches(r[0], q)]
     open_rows = [r for r in sel if r[1] == "open"]
-    full_n = sum(1 for r in sel if r[1] == "full")
-    scope = "Seçtiğin günlerde" if (days or dates) else "Şu an"
+    full_rows = [r for r in sel if r[1] == "full"]
+    scope = f"{label} için" if label else "Şu an"
     if not sel:
-        body = f"{scope} hiç ders görünmüyor (sistem o günler için henüz açılmamış olabilir)."
-    elif not open_rows:
-        body = f"{scope} boş yer yok. {full_n} ders dolu, yer açılınca haber vereceğim."
+        body = (f"{scope} hiç ders görünmüyor. "
+                "O gün/saatte ders yok ya da sistem henüz açılmamış olabilir.")
     else:
-        lines = [f"{scope} {len(open_rows)} derste boş yer var:"]
-        for text, _, free in open_rows:
-            lines.append(f"• {pretty(text, free)}")
-        if full_n:
-            lines.append(f"\n{full_n} ders dolu, yer açılınca haber vereceğim.")
+        if open_rows:
+            lines = [f"{scope} {len(open_rows)} derste boş yer var:"]
+            lines += [f"• {pretty(text, free)}" for text, _, free in open_rows]
+        else:
+            lines = [f"{scope} boş yer yok."]
+        if full_rows:
+            if label:  # filtre varsa dolu olanları da tek tek göster
+                lines.append("\nDolu olanlar (yer açılınca haber vereceğim):")
+                lines += [f"• {make_key(text)[:120]}" for text, _, _ in full_rows[:15]]
+            else:
+                lines.append(f"\n{len(full_rows)} ders dolu, yer açılınca haber vereceğim.")
         body = "\n".join(lines)
     booked = [r for r in sel if r[1] == "booked"]
     if booked:
@@ -495,7 +829,7 @@ def check(dump=False, summary=False):
     state = load_state()
     questions = []
     try:
-        lessons = read_lessons()
+        lessons = read_lessons(after=process_targets)
     except Exception as e:
         log("HATA:", e)
         err = short_error(e)
@@ -555,18 +889,36 @@ def check(dump=False, summary=False):
 
 
 def answer_only(question):
-    """Telegram'dan gelen soruya cevap verir; kayıtlı durumu değiştirmez."""
+    """Telegram'dan gelen mesajı işler: soru, ya da rez / hedefler / rez iptal komutları."""
+    cmd = command_of(question)
     try:
-        lessons = read_lessons()
+        if cmd == "list":
+            handle_list()
+            return 0
+        if cmd == "remove":
+            handle_remove(question)
+            return 0
+    except Exception as e:
+        notify("Pilates botu", f"Hedefler güncellenemedi: {short_error(e)}", priority=3, tags=("warning",))
+        return 1
+
+    def after(page, lessons):
+        if not lessons:
+            send_chunks("Boş yerler 📋", "Randevu sayfasında hiç ders görünmüyor (sistem şu an kapalı olabilir).")
+            return
+        if cmd == "add":
+            handle_add(question, lessons)
+        else:
+            answer_request(question, lessons)
+        process_targets(page, lessons)
+
+    try:
+        read_lessons(after)
     except Exception as e:
         log("HATA:", e)
         notify("Pilates botu", f"Şu an siteye bakamadım: {short_error(e)}", priority=3, tags=("warning",))
         return 1
-    if not lessons:
-        send_chunks("Boş yerler 📋", "Randevu sayfasında hiç ders görünmüyor (sistem şu an kapalı olabilir).")
-        return 0
-    answer_request(question, lessons)
-    log(f"Soru cevaplandı ({len(lessons)} ders okundu).")
+    log("Mesaj işlendi.")
     return 0
 
 
