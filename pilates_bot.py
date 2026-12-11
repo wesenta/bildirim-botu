@@ -46,6 +46,7 @@ NTFY_TOPIC = os.getenv("NTFY_TOPIC", "")
 NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh")
 WATCH = os.getenv("WATCH", "")
 STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
+SESSION_FILE = Path(os.getenv("SESSION_FILE", "session.json"))  # açık oturum (çerezler)
 DEBUG_DIR = Path(os.getenv("DEBUG_DIR", "debug"))
 # İsteğe bağlı: otomatik bulma çalışmazsa elle CSS seçici verilebilir
 USER_SELECTOR = os.getenv("USER_SELECTOR", "")
@@ -341,7 +342,9 @@ def set_value(loc, value):
 def login(page):
     goto(page, RANDEVU_URL)
     if not looks_logged_out(page):
+        log("Önceki oturum açık, yeniden giriş yapılmadı.")
         return True
+    log("Giriş yapılıyor.")
     if not find_login_form(page):
         save_debug(page, "giris_bulunamadi")
         raise RuntimeError("Giriş formu bulunamadı (LOGIN_URL ayarlanmalı).")
@@ -385,14 +388,21 @@ def read_lessons():
         if CHROME_PATH:
             kw["executable_path"] = CHROME_PATH
         browser = p.chromium.launch(**kw)
+        session = {}
+        if SESSION_FILE.exists():
+            session["storage_state"] = str(SESSION_FILE)  # önceki oturumla devam et
         ctx = browser.new_context(user_agent=UA, locale="tr-TR", timezone_id="Europe/Istanbul",
-                                  viewport={"width": 1280, "height": 900})
+                                  viewport={"width": 1280, "height": 900}, **session)
         page = ctx.new_page()
         try:
             login(page)
             page.wait_for_timeout(2000)  # AJAX ile yüklenen takvim için
             lessons = page.evaluate(EXTRACT_JS)
             save_debug(page, "randevu")
+            try:
+                ctx.storage_state(path=str(SESSION_FILE))
+            except Exception as e:
+                log("oturum kaydedilemedi:", e)
             return lessons
         finally:
             browser.close()
