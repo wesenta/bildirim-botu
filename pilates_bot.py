@@ -29,7 +29,7 @@ import random
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import requests
@@ -354,18 +354,100 @@ def read_lessons():
             browser.close()
 
 
+# ---------------------------------------------------------------- Telegram'dan gelen sorular
+DAYS = ["pazartesi", "sali", "carsamba", "persembe", "cuma", "cumartesi", "pazar"]
+DATE_RE = re.compile(r"\b(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?\b")
+
+
+def lesson_index(text):
+    """Ders metnine tarihinden hesaplanan gün adını ve 'gg.aa' biçimini ekler."""
+    t = tr_fold(text)
+    m = DATE_RE.search(text)
+    if m:
+        d, mo = int(m[1]), int(m[2])
+        y = int(m[3]) if m[3] else date.today().year
+        if y < 100:
+            y += 2000
+        try:
+            t += f" {DAYS[date(y, mo, d).weekday()]} {d}.{mo}"
+        except ValueError:
+            pass
+    return t
+
+
+def parse_query(msg):
+    """'salı ve perşembe boş mu', 'yarın', '15.12' gibi mesajlardan gün/tarih filtresi çıkarır."""
+    t = tr_fold(msg)
+    days, dates = set(), set()
+    for w in re.findall(r"[a-z]+", t):
+        hit = [d for d in DAYS if w.startswith(d)]
+        if hit:
+            days.add(max(hit, key=len))  # 'pazartesi' 'pazar' sanılmasın
+        if w.startswith("bugun"):
+            dates.add(date.today())
+        if w.startswith("yarin"):
+            dates.add(date.today() + timedelta(days=1))
+    for m in DATE_RE.finditer(msg):
+        try:
+            dates.add(date(date.today().year, int(m[2]), int(m[1])))
+        except ValueError:
+            pass
+    return days, {f"{d.day}.{d.month}" for d in dates}
+
+
+def answer_request(msg, lessons):
+    days, dates = parse_query(msg)
+    rows = [(l["text"], *classify(l)) for l in lessons]
+    def wanted(text):
+        if not days and not dates:
+            return True
+        idx = lesson_index(text)
+        return any(re.search(rf"\b{d}\b", idx) for d in days) or any(re.search(rf"(?<![\d.]){re.escape(x)}\b", idx) for x in dates)
+    sel = [r for r in rows if wanted(r[0])]
+    open_rows = [r for r in sel if r[1] == "open"]
+    full_n = sum(1 for r in sel if r[1] == "full")
+    scope = "Seçtiğin günlerde" if (days or dates) else "Şu an"
+    if not sel:
+        body = f"{scope} hiç ders görünmüyor (sistem o günler için henüz açılmamış olabilir)."
+    elif not open_rows:
+        body = f"{scope} boş yer yok. {full_n} ders dolu, yer açılınca haber vereceğim."
+    else:
+        lines = [f"{scope} {len(open_rows)} derste boş yer var:"]
+        for text, _, free in open_rows:
+            lines.append(f"• {make_key(text)[:120]}" + (f" — {free} boş" if free else ""))
+        if full_n:
+            lines.append(f"\n{full_n} ders dolu, yer açılınca haber vereceğim.")
+        body = "\n".join(lines)
+    send_chunks("Boş yerler 📋", body)
+
+
+def send_chunks(title, body, limit=3500):
+    chunk, parts = "", []
+    for line in body.split("\n"):
+        if len(chunk) + len(line) + 1 > limit:
+            parts.append(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    parts.append(chunk)
+    for i, part in enumerate(parts):
+        notify(title if i == 0 else f"{title} ({i + 1})", part.strip(), priority=3, tags=("clipboard",))
+
+
 # ---------------------------------------------------------------- ana akış
 def check(dump=False, summary=False):
     state = load_state()
+    questions = []
     try:
         lessons = read_lessons()
     except Exception as e:
         log("HATA:", e)
         err = str(e)[:200]
-        if state.get("error") != err:  # aynı hatayı tekrar tekrar bildirme
+        if questions:
+            notify("Pilates botu", f"Şu an siteye bakamadım: {err}", priority=3, tags=("warning",))
+        elif state.get("error") != err:  # aynı hatayı tekrar tekrar bildirme
             notify("Pilates botu: sorun var", err, priority=3, tags=("warning",))
-            state["error"] = err
-            save_state(state)
+        state["error"] = err
+        save_state(state)
         return 1
 
     state.pop("error", None)
@@ -376,7 +458,7 @@ def check(dump=False, summary=False):
 
     if not lessons:
         log("Sayfada ders bulunamadı (sistem kapalı olabilir).")
-        if summary or not state.get("empty_warned"):
+        if summary or questions or not state.get("empty_warned"):
             notify("Pilates botu: ders bulunamadı",
                    "Giriş yapıldı ama randevu sayfasında ders okunamadı. "
                    "Sistem şu an kapalı olabilir ya da sayfa düzeni farklı.", priority=3, tags=("warning",))
@@ -402,7 +484,9 @@ def check(dump=False, summary=False):
         extra = f"{free} boş yer" if free else "Yer açıldı"
         notify("Pilates: yer açıldı! 🎉", f"{extra}\n{text[:250]}")
 
-    if summary or not prev:
+    for q in questions:
+        answer_request(q, lessons)
+    if summary or (not prev and not questions):
         send_summary(lessons, first_run=not prev and not summary)
 
     counts = {s: sum(1 for v in current.values() if v["status"] == s) for s in ("open", "full", "unknown")}
@@ -414,6 +498,22 @@ def check(dump=False, summary=False):
     return 0
 
 
+def answer_only(question):
+    """Telegram'dan gelen soruya cevap verir; kayıtlı durumu değiştirmez."""
+    try:
+        lessons = read_lessons()
+    except Exception as e:
+        log("HATA:", e)
+        notify("Pilates botu", f"Şu an siteye bakamadım: {str(e)[:200]}", priority=3, tags=("warning",))
+        return 1
+    if not lessons:
+        send_chunks("Boş yerler 📋", "Randevu sayfasında hiç ders görünmüyor (sistem şu an kapalı olabilir).")
+        return 0
+    answer_request(question, lessons)
+    log(f"Soru cevaplandı ({len(lessons)} ders okundu).")
+    return 0
+
+
 def send_summary(lessons, first_run=False):
     rows = [(l["text"], *classify(l)) for l in lessons]
     open_rows = [r for r in rows if r[1] == "open"]
@@ -421,14 +521,16 @@ def send_summary(lessons, first_run=False):
     lines = [f"Toplam {len(rows)} ders: {len(open_rows)} boş yerli, {len(full_rows)} dolu."]
     if open_rows:
         lines.append("\nBoş yer olanlar:")
-        for text, _, free in open_rows[:20]:
-            lines.append(f"• {text[:120]}" + (f"  ({free} boş)" if free else ""))
+        for text, _, free in open_rows:
+            lines.append(f"• {make_key(text)[:120]}" + (f" — {free} boş" if free else ""))
     if full_rows:
         lines.append("\nDolu (yer açılınca haber vereceğim):")
-        for text, _, _ in full_rows[:20]:
+        for text, _, _ in full_rows[:30]:
             lines.append(f"• {make_key(text)[:120]}")
     title = "Pilates botu başladı 👀" if first_run else "Pilates: şu anki durum"
-    notify(title, "\n".join(lines)[:3500], priority=3, tags=("clipboard",))
+    if first_run:
+        lines.append("\nİstediğin zaman bana 'boş yerler', 'salı', 'yarın' ya da '15.12' yaz, listeleyeyim.")
+    send_chunks(title, "\n".join(lines))
 
 
 def main():
@@ -436,6 +538,7 @@ def main():
     ap.add_argument("--loop", type=int, default=0, help="Saniye cinsinden tekrar aralığı (0 = tek sefer)")
     ap.add_argument("--dump", action="store_true", help="Bulunan dersleri yazdır")
     ap.add_argument("--test-notify", action="store_true", help="Deneme bildirimi gönder")
+    ap.add_argument("--soru", default=None, help="Telegram'dan gelen soruya cevap ver")
     ap.add_argument("--summary", action="store_true", help="Şu anki durumu Telegram'a gönder")
     ap.add_argument("--chat-id", action="store_true", help="Telegram chat id'ni bul")
     args = ap.parse_args()
@@ -449,6 +552,8 @@ def main():
     if not (USER and PASS):
         print("ONS_AD_SOYAD ve ONS_DOGUM_TARIHI ayarlanmalı.", file=sys.stderr)
         return 2
+    if args.soru is not None:
+        return answer_only(args.soru)
     if not args.loop:
         return check(args.dump, args.summary)
     while True:
