@@ -215,6 +215,34 @@ TEXT_INPUTS = ("input:visible:not([type=hidden]):not([type=checkbox]):not([type=
                ":not([type=submit]):not([type=button]):not([type=image])")
 
 
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+def settle(page, ms=8000):
+    """Sayfanın sakinleşmesini kısa süre bekler; arka planda sürekli yükleme varsa takılmaz."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=ms)
+    except Exception:
+        pass
+
+
+def goto(page, url, timeout=45000):
+    for attempt in range(2):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            break
+        except Exception:
+            if attempt:
+                raise
+            log("Sayfa geç açıldı, tekrar deneniyor:", url)
+    settle(page)
+
+
+def short_error(e):
+    return str(e).split("\n")[0][:200]
+
+
 def body_text(page):
     try:
         return page.inner_text("body", timeout=3000)
@@ -243,7 +271,7 @@ def find_login_form(page):
     link = page.locator("a").filter(has_text=re.compile(r"giri[şs]|t[ıi]kla|login", re.I))
     if link.count():
         link.first.click()
-        page.wait_for_load_state("networkidle")
+        settle(page)
         if has_login_form(page):
             return True
     candidates = [LOGIN_URL] if LOGIN_URL else []
@@ -251,7 +279,7 @@ def find_login_form(page):
                    "https://onspilates.com/takip/", "https://onspilates.com/takip/index.php"]
     for url in candidates:
         try:
-            page.goto(url, wait_until="networkidle", timeout=20000)
+            goto(page, url, timeout=20000)
         except Exception:
             continue
         if has_login_form(page):
@@ -295,7 +323,7 @@ def set_value(loc, value):
 
 
 def login(page):
-    page.goto(RANDEVU_URL, wait_until="networkidle", timeout=30000)
+    goto(page, RANDEVU_URL)
     if not looks_logged_out(page):
         return True
     if not find_login_form(page):
@@ -325,10 +353,10 @@ def login(page):
         btn.first.click()
     else:
         date_in.press("Enter")
-    page.wait_for_load_state("networkidle", timeout=30000)
+    settle(page, 15000)
     page.wait_for_timeout(1500)
 
-    page.goto(RANDEVU_URL, wait_until="networkidle", timeout=30000)
+    goto(page, RANDEVU_URL)
     if looks_logged_out(page):
         save_debug(page, "giris_basarisiz")
         raise RuntimeError("Giriş başarısız: ad soyad / doğum tarihi kabul edilmedi.")
@@ -341,7 +369,7 @@ def read_lessons():
         if CHROME_PATH:
             kw["executable_path"] = CHROME_PATH
         browser = p.chromium.launch(**kw)
-        ctx = browser.new_context(locale="tr-TR", timezone_id="Europe/Istanbul",
+        ctx = browser.new_context(user_agent=UA, locale="tr-TR", timezone_id="Europe/Istanbul",
                                   viewport={"width": 1280, "height": 900})
         page = ctx.new_page()
         try:
@@ -441,7 +469,7 @@ def check(dump=False, summary=False):
         lessons = read_lessons()
     except Exception as e:
         log("HATA:", e)
-        err = str(e)[:200]
+        err = short_error(e)
         if questions:
             notify("Pilates botu", f"Şu an siteye bakamadım: {err}", priority=3, tags=("warning",))
         elif state.get("error") != err:  # aynı hatayı tekrar tekrar bildirme
@@ -504,7 +532,7 @@ def answer_only(question):
         lessons = read_lessons()
     except Exception as e:
         log("HATA:", e)
-        notify("Pilates botu", f"Şu an siteye bakamadım: {str(e)[:200]}", priority=3, tags=("warning",))
+        notify("Pilates botu", f"Şu an siteye bakamadım: {short_error(e)}", priority=3, tags=("warning",))
         return 1
     if not lessons:
         send_chunks("Boş yerler 📋", "Randevu sayfasında hiç ders görünmüyor (sistem şu an kapalı olabilir).")
