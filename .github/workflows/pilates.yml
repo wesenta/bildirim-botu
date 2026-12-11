@@ -39,6 +39,8 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
       WATCH: ${{ vars.WATCH }}
+      HEDEF: ${{ vars.HEDEF }}
+      GH_PAT: ${{ secrets.GH_PAT }}
       TZ: Europe/Istanbul
     steps:
       - uses: actions/checkout@v4
