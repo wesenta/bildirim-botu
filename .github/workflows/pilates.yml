@@ -2,14 +2,19 @@ name: Pilates boş yer takibi
 
 on:
   schedule:
-    # 10 dakikada bir, sadece 07:00-23:00 (Türkiye saati = UTC+3, cron UTC ile yazılır)
-    - cron: "*/10 4-19 * * *"
+    # Asıl zamanlayıcı Cloudflare Worker'da (gündüz 10, gece 30 dakikada bir).
+    # GitHub'ınki sık atladığı için bu sadece yedek: gün boyu saatte bir
+    - cron: "37 * * * *"
   workflow_dispatch:          # Actions sekmesinden elle ya da Telegram'dan tetiklenir
     inputs:
       soru:
         description: "Telegram'dan gelen soru (boş bırak)"
         type: string
         default: ""
+      zamanli:
+        description: "Cloudflare zamanlayıcısından gelen kontrol (elle çalıştırırken işaretleme)"
+        type: boolean
+        default: false
       ozet:
         description: "Şu an boş olan dersleri Telegram'a gönder"
         type: boolean
@@ -88,7 +93,7 @@ jobs:
         if: ${{ inputs.soru == '' && !inputs.test_notify && !inputs.find_chat_id }}
         run: |
           # zamanlanmış kontrolleri her seferinde rastgele 0-90 sn kaydır
-          if [ "${{ github.event_name }}" = "schedule" ]; then sleep $((RANDOM % 90)); fi
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.zamanli }}" = "true" ]; then sleep $((RANDOM % 90)); fi
           python pilates_bot.py ${{ inputs.ozet && '--summary' || '' }}
 
       - name: Durumu kaydet
