@@ -272,6 +272,10 @@ def block_extras(route):
     return route.continue_()
 
 
+def is_unreachable(err):
+    return "cevap vermedi" in err or "Timeout" in err or "ERR_" in err
+
+
 def short_error(e):
     return str(e).split("\n")[0][:200]
 
@@ -853,14 +857,30 @@ def check(dump=False, summary=False):
     except Exception as e:
         log("HATA:", e)
         err = short_error(e)
-        if questions:
-            notify("Pilates botu", f"Şu an siteye bakamadım: {err}", priority=3, tags=("warning",))
-        elif state.get("error") != err:  # aynı hatayı tekrar tekrar bildirme
+        fails = state.get("fail_count", 0) + 1
+        state["fail_count"] = fails
+        if is_unreachable(err):
+            # Site bazı GitHub sunucularına cevap vermiyor; tek tük düşen kontrol için rahatsız etme.
+            # 3 kontrol üst üste düşerse bir kez haber ver.
+            if fails == 3:
+                notify("Pilates botu: siteye ulaşamıyorum",
+                       "Son 3 kontrolde site cevap vermedi. Denemeye devam ediyorum, düzelince haber vereceğim.",
+                       priority=3, tags=("warning",))
+                state["warned"] = True
+            state["error"] = err
+            save_state(state)
+            return 0  # GitHub 'başarısız' e-postası gelmesin
+        if state.get("error") != err:  # aynı hatayı tekrar tekrar bildirme
             notify("Pilates botu: sorun var", err, priority=3, tags=("warning",))
+            state["warned"] = True
         state["error"] = err
         save_state(state)
         return 1
 
+    if state.pop("warned", False):
+        notify("Pilates botu: düzeldi ✅", "Siteye tekrar ulaşabiliyorum, kontroller normal devam ediyor.",
+               priority=3, tags=("white_check_mark",))
+    state["fail_count"] = 0
     state.pop("error", None)
     if dump:
         for l in lessons:
@@ -936,8 +956,21 @@ def answer_only(question):
         read_lessons(after)
     except Exception as e:
         log("HATA:", e)
-        notify("Pilates botu", f"Şu an siteye bakamadım: {short_error(e)}", priority=3, tags=("warning",))
-        return 1
+        err = short_error(e)
+        if is_unreachable(err) and os.getenv("TEKRAR", "") != "true" and GH_PAT and GH_REPO:
+            # Bu GitHub sunucusu engelli olabilir: botu başka bir sunucuda bir kez daha başlat
+            try:
+                r = gh("POST", "/actions/workflows/pilates.yml/dispatches",
+                       json={"ref": "main", "inputs": {"soru": question, "tekrar": "true"}})
+                r.raise_for_status()
+                notify("Pilates botu", "Site bu sefer cevap vermedi, başka bir sunucudan tekrar deniyorum ⏳",
+                       priority=3, tags=("hourglass",))
+                return 0
+            except Exception as e2:
+                log("Tekrar başlatılamadı:", e2)
+        notify("Pilates botu", f"Şu an siteye bakamadım: {err}\nBirkaç dakika sonra tekrar yazabilirsin.",
+               priority=3, tags=("warning",))
+        return 0 if is_unreachable(err) else 1
     log("Mesaj işlendi.")
     return 0
 

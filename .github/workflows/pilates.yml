@@ -11,6 +11,10 @@ on:
         description: "Telegram'dan gelen soru (boş bırak)"
         type: string
         default: ""
+      tekrar:
+        description: "Telegram sorusunun ikinci denemesi (elle çalıştırırken işaretleme)"
+        type: boolean
+        default: false
       zamanli:
         description: "Cloudflare zamanlayıcısından gelen kontrol (elle çalıştırırken işaretleme)"
         type: boolean
@@ -78,6 +82,7 @@ jobs:
         if: ${{ inputs.soru != '' }}
         env:
           SORU: ${{ inputs.soru }}
+          TEKRAR: ${{ inputs.tekrar }}
           USE_SESSION: "0"   # zamanlanmış kontrolle aynı oturumu paylaşıp kilitlenmesin
         run: python pilates_bot.py --soru "$SORU"
 
