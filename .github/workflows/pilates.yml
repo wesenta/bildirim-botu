@@ -96,9 +96,11 @@ jobs:
 
       - name: Kontrol et
         if: ${{ inputs.soru == '' && !inputs.test_notify && !inputs.find_chat_id }}
+        env:
+          TEKRAR: ${{ inputs.tekrar }}
         run: |
-          # zamanlanmış kontrolleri her seferinde rastgele 0-90 sn kaydır
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.zamanli }}" = "true" ]; then sleep $((RANDOM % 90)); fi
+          # zamanlanmış kontrolleri her seferinde rastgele 0-90 sn kaydır (tekrar denemesinde bekleme)
+          if [ "$TEKRAR" != "true" ] && { [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.zamanli }}" = "true" ]; }; then sleep $((RANDOM % 90)); fi
           python pilates_bot.py ${{ inputs.ozet && '--summary' || '' }}
 
       - name: Durumu kaydet

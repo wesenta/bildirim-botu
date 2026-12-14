@@ -857,12 +857,23 @@ def check(dump=False, summary=False):
     except Exception as e:
         log("HATA:", e)
         err = short_error(e)
-        fails = state.get("fail_count", 0) + 1
+        retry_run = os.getenv("TEKRAR", "") == "true"
+        if is_unreachable(err) and not retry_run and GH_PAT and GH_REPO:
+            # Bu GitHub sunucusu engelli olabilir: kontrolü hemen başka bir sunucuda bir kez daha başlat
+            try:
+                r = gh("POST", "/actions/workflows/pilates.yml/dispatches",
+                       json={"ref": "main", "inputs": {"zamanli": "true", "tekrar": "true"}})
+                r.raise_for_status()
+                log("Kontrol başka bir sunucuda tekrar başlatıldı.")
+            except Exception as e2:
+                log("Tekrar başlatılamadı:", e2)
+        # Sayaç sadece ilk denemede artar: "3 kontrol" = ikinci deneme de düşen 3 kontrol
+        fails = state.get("fail_count", 0) + (0 if retry_run else 1)
         state["fail_count"] = fails
         if is_unreachable(err):
             # Site bazı GitHub sunucularına cevap vermiyor; tek tük düşen kontrol için rahatsız etme.
             # 3 kontrol üst üste düşerse bir kez haber ver.
-            if fails == 3:
+            if fails >= 3 and not state.get("warned"):
                 notify("Pilates botu: siteye ulaşamıyorum",
                        "Son 3 kontrolde site cevap vermedi. Denemeye devam ediyorum, düzelince haber vereceğim.",
                        priority=3, tags=("warning",))
